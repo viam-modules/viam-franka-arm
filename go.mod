@@ -3,8 +3,8 @@ module github.com/viam-modules/viam-franka-arm
 go 1.26.10
 
 require (
-	go.viam.com/api v0.1.610
-	go.viam.com/rdk v1.17.0
+	go.viam.com/api v0.1.611
+	go.viam.com/rdk v1.18.0
 )
 
 require (
