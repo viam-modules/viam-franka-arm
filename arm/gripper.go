@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -115,7 +116,7 @@ type frankaGripper struct {
 	mu     sync.Mutex
 	handle *C.fr_gripper_t
 	closed atomic.Bool
-	moving atomic.Bool
+	motion gripperMotion
 }
 
 // handSTLPath resolves the Franka Hand collision mesh next to the module
@@ -205,20 +206,48 @@ func (g *frankaGripper) readState() (width, max float64, err error) {
 
 // Open releases the jaws to their fully open position.
 func (g *frankaGripper) Open(ctx context.Context, extra map[string]any) error {
+	return g.move(ctx, g.maxWidthM.Load().(float64), "open")
+}
+
+// SetPercentOpen moves the jaws to percentOpen of max_width (0 = closed, 1 = open).
+func (g *frankaGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if !(percentOpen >= 0 && percentOpen <= 1) {
+		return fmt.Errorf("percent open must be in [0, 1], got %v", percentOpen)
+	}
+	return g.move(ctx, percentOpen*g.maxWidthM.Load().(float64), "set percent open")
+}
+
+// PercentOpen reports the current jaw width as a fraction of max_width.
+func (g *frankaGripper) PercentOpen(ctx context.Context, extra map[string]any) (float64, error) {
+	w, max, err := g.readState()
+	if err != nil {
+		return 0, err
+	}
+	if max <= 0 {
+		return 0, fmt.Errorf("gripper reported max_width %v", max)
+	}
+	return math.Max(0, math.Min(1, w/max)), nil
+}
+
+// Properties reports that this gripper supports SetPercentOpen and PercentOpen.
+func (g *frankaGripper) Properties(ctx context.Context, extra map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
+}
+
+// move drives the jaws to target metres at the configured speed.
+func (g *frankaGripper) move(ctx context.Context, target float64, op string) error {
 	if g.closed.Load() {
 		return errors.New("gripper closed")
 	}
-	g.moving.Store(true)
-	defer g.moving.Store(false)
-
-	target := g.maxWidthM.Load().(float64)
-	rc, msg := withErrBuf(func(buf *C.char, n C.size_t) C.int {
-		return C.fr_gripper_move(g.handle, C.double(target), C.double(g.conf.speed()), buf, n)
-	})
-	if rc != C.FR_OK {
-		return fmt.Errorf("gripper open: %s", msg)
-	}
-	return nil
+	return g.motion.do(ctx, func() error {
+		rc, msg := withErrBuf(func(buf *C.char, n C.size_t) C.int {
+			return C.fr_gripper_move(g.handle, C.double(target), C.double(g.conf.speed()), buf, n)
+		})
+		if rc != C.FR_OK {
+			return fmt.Errorf("gripper %s: %s", op, msg)
+		}
+		return nil
+	}, g.stopMotion)
 }
 
 // Grab attempts to grasp an unknown-width object. Returns true if the grasp
@@ -227,31 +256,30 @@ func (g *frankaGripper) Grab(ctx context.Context, extra map[string]any) (bool, e
 	if g.closed.Load() {
 		return false, errors.New("gripper closed")
 	}
-	g.moving.Store(true)
-	defer g.moving.Store(false)
-
-	rc, _ := withErrBuf(func(buf *C.char, n C.size_t) C.int {
-		return C.fr_gripper_grasp(
-			g.handle,
-			C.double(graspTargetMeters),
-			C.double(g.conf.speed()),
-			C.double(g.conf.force()),
-			C.double(defaultEpsilonInner),
-			C.double(defaultEpsilonOuter),
-			buf, n,
-		)
-	})
+	err := g.motion.do(ctx, func() error {
+		rc, msg := withErrBuf(func(buf *C.char, n C.size_t) C.int {
+			return C.fr_gripper_grasp(
+				g.handle,
+				C.double(graspTargetMeters),
+				C.double(g.conf.speed()),
+				C.double(g.conf.force()),
+				C.double(defaultEpsilonInner),
+				C.double(defaultEpsilonOuter),
+				buf, n,
+			)
+		})
+		if rc != C.FR_OK {
+			return errors.New(msg)
+		}
+		return nil
+	}, g.stopMotion)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, err
+	}
 	// libfranka returns false (translated to ErrCommand) when the jaws closed
 	// past the target without grasping. That's a normal "nothing there" outcome
 	// for the Grab semantics: report holding=false rather than an error.
-	holding, herr := g.isHolding()
-	if herr != nil {
-		return false, herr
-	}
-	if rc != C.FR_OK && holding {
-		return true, nil
-	}
-	return holding, nil
+	return g.isHolding()
 }
 
 func (g *frankaGripper) isHolding() (bool, error) {
@@ -264,6 +292,11 @@ func (g *frankaGripper) isHolding() (bool, error) {
 
 // Stop interrupts an in-flight gripper motion.
 func (g *frankaGripper) Stop(ctx context.Context, extra map[string]any) error {
+	g.motion.cancel()
+	return g.stopMotion()
+}
+
+func (g *frankaGripper) stopMotion() error {
 	rc, msg := withErrBuf(func(buf *C.char, n C.size_t) C.int {
 		return C.fr_gripper_stop(g.handle, buf, n)
 	})
@@ -275,7 +308,7 @@ func (g *frankaGripper) Stop(ctx context.Context, extra map[string]any) error {
 
 // IsMoving reports whether the gripper is mid-motion.
 func (g *frankaGripper) IsMoving(ctx context.Context) (bool, error) {
-	return g.moving.Load(), nil
+	return g.motion.moving.Load(), nil
 }
 
 // IsHoldingSomething reads the current jaw width and infers a holding state.

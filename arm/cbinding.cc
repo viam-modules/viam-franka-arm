@@ -278,10 +278,8 @@ extern "C" int fr_gripper_grasp(fr_gripper_t* g, double width, double speed,
 
 extern "C" int fr_gripper_stop(fr_gripper_t* g, char* err, size_t err_size) {
     if (g == nullptr) return FR_ERR_INVALID;
-    return guard([&] {
-        std::lock_guard<std::mutex> lk(g->mu);
-        g->gripper->stop();
-    }, err, err_size);
+    // No g->mu: move/grasp hold it while they block, and stop must interrupt them.
+    return guard([&] { g->gripper->stop(); }, err, err_size);
 }
 
 extern "C" int fr_gripper_read_state(fr_gripper_t* g, double* width_m,
